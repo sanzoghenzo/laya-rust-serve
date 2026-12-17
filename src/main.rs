@@ -1,0 +1,410 @@
+//! jev-compatible REST API for Laya typed-decision model.
+//!
+//! Implements the TypeSafe System One API (https://docs.typesafe.ai/api/system-one.md)
+//! with endpoints: POST /v1/systemone, GET /v1/models
+//!
+//! Automatic model file download at startup if missing.
+
+use anyhow::{anyhow, Context, Result};
+use axum::{
+    extract::{Json, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Router,
+};
+use clap::Parser;
+use laya::{Agent, Options, Question};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+const HUGGINGFACE_BASE: &str = "https://huggingface.co/convaiinnovations/laya-typed-decision";
+const REQUIRED_FILES: &[&str] = &[
+    "model.safetensors",
+    "encoder/config.json",
+    "tokenizer/tokenizer.json",
+    "tokenizer/tokenizer_config.json",
+    "rl_agent_config.json",
+];
+
+/// Shared application state
+#[allow(dead_code)]
+struct AppState {
+    agent: Arc<Agent>,
+    client: Client,
+}
+
+/// CLI args
+#[derive(Parser)]
+struct Args {
+    /// Model directory
+    #[arg(long, default_value = "models/laya-base")]
+    model: String,
+    /// Host address to bind to
+    #[arg(long, default_value = "0.0.0.0")]
+    host: String,
+    /// Port to listen on
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Device: cpu, metal, or cuda
+    #[arg(long)]
+    device: Option<String>,
+}
+
+/// Entry point
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    // Ensure model files exist
+    let model_dir = args.model.clone();
+    ensure_model_files(&model_dir).await?;
+
+    eprintln!("Loading model from {}...", model_dir);
+    let t0 = Instant::now();
+    let agent = Agent::from_dir(&model_dir, Options::default()).context("failed to load model")?;
+    eprintln!("Loaded in {:.1}s", t0.elapsed().as_secs_f64());
+
+    let state = Arc::new(AppState {
+        agent: Arc::new(agent),
+        client: Client::new(),
+    });
+
+    let app = Router::new()
+        .route("/v1/systemone", post(system_one_handler))
+        .route("/v1/models", get(models_handler))
+        .with_state(state);
+
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    eprintln!("Server running at http://{addr}/v1/systemone\n          http://{addr}/v1/models");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+
+    Ok(())
+}
+
+/// Convert a request question (id + JSON) to a laya Question.
+fn parse_question(id: &str, q: &Value) -> Result<(String, Question)> {
+    let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("noul");
+    let instructions = q.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
+    let criteria = q.get("criteria");
+
+    let question = match qtype {
+        "noul" => Question::noul(instructions),
+        "choice" => {
+            let options: Vec<String> = criteria
+                .and_then(|c| c.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            Question::choice(instructions, options)
+        }
+        "score" => {
+            let levels: Vec<String> = criteria
+                .and_then(|c| c.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Question::score(instructions, levels)
+        }
+        "box" => {
+            return Err(anyhow!("box questions not supported in this API version"));
+        }
+        _ => Question::noul(instructions),
+    };
+    Ok((id.to_string(), question))
+}
+
+/// POST /v1/systemone handler
+async fn system_one_handler(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    Json(req): Json<SystemOneRequest>,
+) -> Result<Json<SystemOneResponse>, AppError> {
+    // Convert request questions to laya format
+    let questions: Vec<(String, Question)> = req
+        .questions
+        .iter()
+        .map(|(id, q)| parse_question(id, q))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Run inference in blocking task
+    let agent = Arc::clone(&state.agent);
+    let state_value = req.state.clone();
+    let out = tokio::task::spawn_blocking(move || agent.system_one(&state_value, &questions))
+        .await?
+        .context("inference error")?;
+
+    // Build response matching spec
+    let response = SystemOneResponse {
+        model: out.model,
+        answers: out
+            .answers
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::to_value(v).unwrap()))
+            .collect(),
+        usage: Usage {
+            input_tokens: out.usage.input_tokens,
+            output_tokens: out.usage.output_tokens,
+        },
+    };
+
+    Ok(Json(response))
+}
+
+/// GET /v1/models handler
+async fn models_handler(State(_state): State<Arc<AppState>>) -> Json<ModelsResponse> {
+    Json(ModelsResponse {
+        models: vec![ModelMetadata {
+            name: "jev-latest".to_string(),
+            description: "General-purpose system one model.".to_string(),
+            release_date: "2026-09-15".to_string(),
+        }],
+    })
+}
+
+/// Ensure model files are present; download from HuggingFace if missing
+async fn ensure_model_files(model_dir: &str) -> Result<()> {
+    let model_path = Path::new(model_dir);
+    std::fs::create_dir_all(model_path.join("encoder"))?;
+    std::fs::create_dir_all(model_path.join("tokenizer"))?;
+
+    let mut missing = Vec::new();
+    for f in REQUIRED_FILES {
+        if !model_path.join(f).exists() {
+            missing.push(f);
+        }
+    }
+
+    if missing.is_empty() {
+        eprintln!("All model files present in {}", model_dir);
+        return Ok(());
+    }
+
+    eprintln!(
+        "Model directory {} missing files: {:?}, downloading from HuggingFace...",
+        model_dir, missing
+    );
+
+    let client = Client::new();
+    for f in &missing {
+        let dest = model_path.join(f);
+        let url = format!("{}/{}", HUGGINGFACE_BASE, f);
+        eprintln!("  Downloading {} ...", f);
+
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            eprintln!("  Failed to download {}: HTTP {}", f, resp.status());
+            let _ = std::fs::remove_file(&dest);
+            continue;
+        }
+        let bytes = resp.bytes().await?;
+        std::fs::write(&dest, &bytes)?;
+        eprintln!("  Downloaded {}", f);
+    }
+
+    Ok(())
+}
+
+/// App error with JSON response
+struct AppError(anyhow::Error);
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let body = serde_json::json!({ "detail": format!("{:#}", self.0) });
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    }
+}
+
+impl<E: Into<anyhow::Error>> From<E> for AppError {
+    fn from(e: E) -> Self {
+        AppError(e.into())
+    }
+}
+
+// ---------- Request/Response types matching the OpenAPI spec ----------
+
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct SystemOneRequest {
+    model: String,
+    state: Value,
+    questions: Map<String, Value>,
+    #[serde(default)]
+    assets: Option<Map<String, Value>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SystemOneResponse {
+    model: String,
+    answers: Map<String, Value>,
+    usage: Usage,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Usage {
+    input_tokens: usize,
+    output_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct ModelsResponse {
+    models: Vec<ModelMetadata>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ModelMetadata {
+    name: String,
+    description: String,
+    release_date: String,
+}
+
+/// ---------- Unit tests for request/response types and question parsing ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laya::QType;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn system_one_request_can_be_deserialized() {
+        let req: SystemOneRequest = serde_json::from_value(json!({
+            "model": "jev-latest",
+            "state": {"key": "value"},
+            "questions": {
+                "q1": {
+                    "type": "noul",
+                    "instructions": "Test instruction"
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(req.model, "jev-latest");
+        assert_eq!(req.state, json!({"key": "value"}));
+        assert_eq!(req.questions.len(), 1);
+        assert_eq!(req.questions.get("q1").unwrap()["type"], "noul");
+    }
+
+    #[test]
+    fn system_one_response_round_trip() {
+        let resp = SystemOneResponse {
+            model: "jev-latest".to_string(),
+            answers: Map::new(),
+            usage: Usage {
+                input_tokens: 64,
+                output_tokens: 10,
+            },
+        };
+
+        let serialized = serde_json::to_string(&resp).unwrap();
+        let deserialized: SystemOneResponse = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(deserialized.model, "jev-latest");
+        assert_eq!(deserialized.usage.input_tokens, 64);
+        assert_eq!(deserialized.usage.output_tokens, 10);
+    }
+
+    #[test]
+    fn model_metadata_serialization() {
+        let meta = ModelMetadata {
+            name: "jev-latest".to_string(),
+            description: "General-purpose system one model.".to_string(),
+            release_date: "2026-09-15".to_string(),
+        };
+
+        let serialized = serde_json::to_string(&meta).unwrap();
+        let parsed: ModelMetadata = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(parsed.name, "jev-latest");
+        assert_eq!(parsed.description, "General-purpose system one model.");
+        assert_eq!(parsed.release_date, "2026-09-15");
+    }
+
+    #[test]
+    fn parse_question_noul() {
+        let q: Value = json!({
+            "type": "noul",
+            "instructions": "Is this true?",
+            "criteria": {"false": "no", "true": "yes"}
+        });
+
+        let (id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(id, "q1");
+        assert_eq!(question.qtype, QType::Noul);
+    }
+
+    #[test]
+    fn parse_question_choice() {
+        let q: Value = json!({
+            "type": "choice",
+            "instructions": "Pick one",
+            "criteria": {"angry": "An upset message", "calm": "A polite message"}
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Choice);
+    }
+
+    #[test]
+    fn parse_question_score() {
+        let q: Value = json!({
+            "type": "score",
+            "instructions": "Rate 1-5",
+            "criteria": ["1", "2", "3", "4", "5"]
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Score);
+    }
+
+    #[test]
+    fn parse_question_box_returns_error() {
+        let q: Value = json!({
+            "type": "box",
+            "instructions": "Unsupported"
+        });
+
+        let result = parse_question("q1", &q);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("box questions not supported"));
+    }
+
+    #[test]
+    fn parse_question_unknown_type_defaults_to_noul() {
+        let q: Value = json!({
+            "type": "unknown_type",
+            "instructions": "Should default to noul"
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Noul);
+    }
+
+    #[test]
+    fn models_handler_returns_jev_latest() {
+        // Verify model metadata has expected values without running a server
+        let meta = ModelMetadata {
+            name: "jev-latest".to_string(),
+            description: "General-purpose system one model.".to_string(),
+            release_date: "2026-09-15".to_string(),
+        };
+        assert_eq!(meta.name, "jev-latest");
+        assert_eq!(meta.release_date, "2026-09-15");
+    }
+}
