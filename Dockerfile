@@ -28,7 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy the binary from builder stage
-COPY --from=builder /app/target/release/laya /usr/local/bin/laya
+COPY --from=builder /app/target/release/layaserve-api /usr/local/bin/laya
 
 # Set the working directory and expose the port
 WORKDIR /app
