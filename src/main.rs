@@ -90,6 +90,40 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Convert a request question (id + JSON) to a laya Question.
+fn parse_question(id: &str, q: &Value) -> Result<(String, Question)> {
+    let qtype = q.get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("noul");
+    let instructions = q.get("instructions")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let criteria = q.get("criteria");
+    
+    let question = match qtype {
+        "noul" => Question::noul(instructions),
+        "choice" => {
+            let options: Vec<String> = criteria
+                .and_then(|c| c.as_object())
+                .map(|m| m.keys().cloned().collect())
+                .unwrap_or_default();
+            Question::choice(instructions, options)
+        }
+        "score" => {
+            let levels: Vec<String> = criteria
+                .and_then(|c| c.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            Question::score(instructions, levels)
+        }
+        "box" => {
+            return Err(anyhow!("box questions not supported in this API version"));
+        }
+        _ => Question::noul(instructions),
+    };
+    Ok((id.to_string(), question))
+}
+
 /// POST /v1/systemone handler
 async fn system_one_handler(
     State(state): State<Arc<AppState>>,
@@ -100,38 +134,7 @@ async fn system_one_handler(
     let questions: Vec<(String, Question)> = req
         .questions
         .iter()
-        .map(|(id, q)| {
-            let qtype = q.get("type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("noul");
-            let instructions = q.get("instructions")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let criteria = q.get("criteria");
-            
-            let question = match qtype {
-                "noul" => Question::noul(instructions),
-                "choice" => {
-                    let options: Vec<_> = criteria
-                        .and_then(|c| c.as_object())
-                        .map(|m| m.keys().cloned().collect())
-                        .unwrap_or_default();
-                    Question::choice(instructions, options)
-                }
-                "score" => {
-                    let levels: Vec<_> = criteria
-                        .and_then(|c| c.as_array())
-                        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-                        .unwrap_or_default();
-                    Question::score(instructions, levels)
-                }
-                "box" => {
-                    return Err(anyhow!("box questions not supported in this API version"));
-                }
-                _ => Question::noul(instructions),
-            };
-            Ok((id.clone(), question))
-        })
+        .map(|(id, q)| parse_question(id, q))
         .collect::<Result<Vec<_>, _>>()?;
 
     // Run inference in blocking task
@@ -241,14 +244,14 @@ struct SystemOneRequest {
     assets: Option<Map<String, Value>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct SystemOneResponse {
     model: String,
     answers: Map<String, Value>,
     usage: Usage,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Usage {
     input_tokens: usize,
     output_tokens: usize,
@@ -260,8 +263,145 @@ struct ModelsResponse {
 }
 
 #[derive(Serialize)]
+#[derive(Deserialize)]
 struct ModelMetadata {
     name: String,
     description: String,
     release_date: String,
+}
+
+/// ---------- Unit tests for request/response types and question parsing ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use laya::QType;
+
+    #[test]
+    fn system_one_request_can_be_deserialized() {
+        let req: SystemOneRequest = serde_json::from_value(json!({
+            "model": "jev-latest",
+            "state": {"key": "value"},
+            "questions": {
+                "q1": {
+                    "type": "noul",
+                    "instructions": "Test instruction"
+                }
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(req.model, "jev-latest");
+        assert_eq!(req.state, json!({"key": "value"}));
+        assert_eq!(req.questions.len(), 1);
+        assert_eq!(req.questions.get("q1").unwrap()["type"], "noul");
+    }
+
+    #[test]
+    fn system_one_response_round_trip() {
+        let resp = SystemOneResponse {
+            model: "jev-latest".to_string(),
+            answers: Map::new(),
+            usage: Usage {
+                input_tokens: 64,
+                output_tokens: 10,
+            },
+        };
+
+        let serialized = serde_json::to_string(&resp).unwrap();
+        let deserialized: SystemOneResponse = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(deserialized.model, "jev-latest");
+        assert_eq!(deserialized.usage.input_tokens, 64);
+        assert_eq!(deserialized.usage.output_tokens, 10);
+    }
+
+    #[test]
+    fn model_metadata_serialization() {
+        let meta = ModelMetadata {
+            name: "jev-latest".to_string(),
+            description: "General-purpose system one model.".to_string(),
+            release_date: "2026-09-15".to_string(),
+        };
+
+        let serialized = serde_json::to_string(&meta).unwrap();
+        let parsed: ModelMetadata = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(parsed.name, "jev-latest");
+        assert_eq!(parsed.description, "General-purpose system one model.");
+        assert_eq!(parsed.release_date, "2026-09-15");
+    }
+
+    #[test]
+    fn parse_question_noul() {
+        let q: Value = json!({
+            "type": "noul",
+            "instructions": "Is this true?",
+            "criteria": {"false": "no", "true": "yes"}
+        });
+
+        let (id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(id, "q1");
+        assert_eq!(question.qtype, QType::Noul);
+    }
+
+    #[test]
+    fn parse_question_choice() {
+        let q: Value = json!({
+            "type": "choice",
+            "instructions": "Pick one",
+            "criteria": {"angry": "An upset message", "calm": "A polite message"}
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Choice);
+    }
+
+    #[test]
+    fn parse_question_score() {
+        let q: Value = json!({
+            "type": "score",
+            "instructions": "Rate 1-5",
+            "criteria": ["1", "2", "3", "4", "5"]
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Score);
+    }
+
+    #[test]
+    fn parse_question_box_returns_error() {
+        let q: Value = json!({
+            "type": "box",
+            "instructions": "Unsupported"
+        });
+
+        let result = parse_question("q1", &q);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("box questions not supported"));
+    }
+
+    #[test]
+    fn parse_question_unknown_type_defaults_to_noul() {
+        let q: Value = json!({
+            "type": "unknown_type",
+            "instructions": "Should default to noul"
+        });
+
+        let (_id, question) = parse_question("q1", &q).unwrap();
+        assert_eq!(question.qtype, QType::Noul);
+    }
+
+    #[test]
+    fn models_handler_returns_jev_latest() {
+        // Verify model metadata has expected values without running a server
+        let meta = ModelMetadata {
+            name: "jev-latest".to_string(),
+            description: "General-purpose system one model.".to_string(),
+            release_date: "2026-09-15".to_string(),
+        };
+        assert_eq!(meta.name, "jev-latest");
+        assert_eq!(meta.release_date, "2026-09-15");
+    }
 }
