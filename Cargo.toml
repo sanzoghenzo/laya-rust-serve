@@ -1,0 +1,55 @@
+[package]
+name = "laya"
+version = "0.1.1"
+edition = "2021"
+rust-version = "1.75"
+authors = ["Enzo Lombardi <enzinol@gmail.com>"]
+description = "Rust inference for the Laya non-autoregressive typed-decision model (ModernBERT-large + RL decision head)"
+repository = "https://github.com/aovestdipaperino/laya-rust"
+license = "Apache-2.0"
+readme = "README.md"
+keywords = ["nlp", "classification", "candle", "modernbert"]
+categories = ["science"]
+# Keep the package lean: the demo screenshots and the checkpoint stay in git / on the Hub.
+exclude = ["models/*", "examples/_*_tmp.rs"]
+
+[dependencies]
+candle-core = "0.9"
+candle-nn = "0.9"
+tokenizers = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net"], optional = true }
+tower = { version = "0.4", optional = true }
+tower-http = { version = "0.5", optional = true }
+reqwest = { version = "0.12", features = ["json"], optional = true }
+
+[features]
+default = []
+# The web console binary. Opt in: it pulls axum and tokio.
+serve = ["axum", "tokio", "tower", "tower-http"]
+# The API server binary
+api = ["axum", "tokio", "tower", "tower-http", "reqwest"]
+metal = ["candle-core/metal", "candle-nn/metal"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
+[[bin]]
+name = "laya"
+path = "src/bin/laya.rs"
+
+[[bin]]
+name = "laya-serve"
+path = "src/bin/laya-serve.rs"
+required-features = ["serve"]
+
+[[bin]]
+name = "layaserve-api"
+path = "src/bin/layaserve_api.rs"
+required-features = ["api"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
