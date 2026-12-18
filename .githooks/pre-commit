@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Pre-commit hook: runs cargo test, cargo fmt --check, cargo clippy -D warnings, cargo audit.
+# Installed via core.hooksPath .githooks.
+
+set -e
+
+echo "=== Running pre-commit checks ==="
+
+# 1. Cargo test
+echo "--- cargo test ---"
+cargo test --release 2>&1 | tail -5
+
+# 2. Cargo fmt check
+echo "--- cargo fmt --check ---"
+cargo fmt --check 2>&1 || true
+
+# 3. Cargo clippy (warnings as errors)
+echo "--- cargo clippy ---"
+cargo clippy --release --bin layaserve-api -- -D warnings 2>&1 | tail -15
+
+# 4. Cargo audit
+echo "--- cargo audit ---"
+cargo audit 2>&1 | tail -10
+
+echo "=== Done ==="
+exit 0

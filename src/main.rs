@@ -1,5 +1,5 @@
 //! jev-compatible REST API for Laya typed-decision model.
-//! 
+//!
 //! Implements the TypeSafe System One API (https://docs.typesafe.ai/api/system-one.md)
 //! with endpoints: POST /v1/systemone, GET /v1/models
 //!
@@ -63,8 +63,7 @@ async fn main() -> Result<()> {
 
     eprintln!("Loading model from {}...", model_dir);
     let t0 = Instant::now();
-    let agent = Agent::from_dir(&model_dir, Options::default())
-        .context("failed to load model")?;
+    let agent = Agent::from_dir(&model_dir, Options::default()).context("failed to load model")?;
     eprintln!("Loaded in {:.1}s", t0.elapsed().as_secs_f64());
 
     let state = Arc::new(AppState {
@@ -92,14 +91,10 @@ async fn main() -> Result<()> {
 
 /// Convert a request question (id + JSON) to a laya Question.
 fn parse_question(id: &str, q: &Value) -> Result<(String, Question)> {
-    let qtype = q.get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("noul");
-    let instructions = q.get("instructions")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let qtype = q.get("type").and_then(|v| v.as_str()).unwrap_or("noul");
+    let instructions = q.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
     let criteria = q.get("criteria");
-    
+
     let question = match qtype {
         "noul" => Question::noul(instructions),
         "choice" => {
@@ -112,7 +107,11 @@ fn parse_question(id: &str, q: &Value) -> Result<(String, Question)> {
         "score" => {
             let levels: Vec<String> = criteria
                 .and_then(|c| c.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
                 .unwrap_or_default();
             Question::score(instructions, levels)
         }
@@ -140,16 +139,18 @@ async fn system_one_handler(
     // Run inference in blocking task
     let agent = Arc::clone(&state.agent);
     let state_value = req.state.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        agent.system_one(&state_value, &questions)
-    })
-    .await?
-    .context("inference error")?;
+    let out = tokio::task::spawn_blocking(move || agent.system_one(&state_value, &questions))
+        .await?
+        .context("inference error")?;
 
     // Build response matching spec
     let response = SystemOneResponse {
         model: out.model,
-        answers: out.answers.into_iter().map(|(k, v)| (k, serde_json::to_value(v).unwrap())).collect(),
+        answers: out
+            .answers
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::to_value(v).unwrap()))
+            .collect(),
         usage: Usage {
             input_tokens: out.usage.input_tokens,
             output_tokens: out.usage.output_tokens,
@@ -160,9 +161,7 @@ async fn system_one_handler(
 }
 
 /// GET /v1/models handler
-async fn models_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Json<ModelsResponse> {
+async fn models_handler(State(_state): State<Arc<AppState>>) -> Json<ModelsResponse> {
     Json(ModelsResponse {
         models: vec![ModelMetadata {
             name: "jev-latest".to_string(),
@@ -192,8 +191,7 @@ async fn ensure_model_files(model_dir: &str) -> Result<()> {
 
     eprintln!(
         "Model directory {} missing files: {:?}, downloading from HuggingFace...",
-        model_dir,
-        missing
+        model_dir, missing
     );
 
     let client = Client::new();
@@ -262,8 +260,7 @@ struct ModelsResponse {
     models: Vec<ModelMetadata>,
 }
 
-#[derive(Serialize)]
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ModelMetadata {
     name: String,
     description: String,
@@ -275,8 +272,8 @@ struct ModelMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
     use laya::QType;
+    use serde_json::{json, Value};
 
     #[test]
     fn system_one_request_can_be_deserialized() {
@@ -379,7 +376,10 @@ mod tests {
 
         let result = parse_question("q1", &q);
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("box questions not supported"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("box questions not supported"));
     }
 
     #[test]
