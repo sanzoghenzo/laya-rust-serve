@@ -136,14 +136,12 @@ async fn system_one_handler(
     _headers: HeaderMap,
     Json(req): Json<SystemOneRequest>,
 ) -> Result<Json<SystemOneResponse>, AppError> {
-    // Convert request questions to laya format
     let questions: Vec<(String, Question)> = req
         .questions
         .iter()
         .map(|(id, q)| parse_question(id, q))
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Run inference in blocking task
     let agent = state
         .agent
         .as_ref()
@@ -154,7 +152,6 @@ async fn system_one_handler(
         .await?
         .context("inference error")?;
 
-    // Build response matching spec
     let response = SystemOneResponse {
         model: out.model,
         answers: out
@@ -454,9 +451,7 @@ mod tests {
                         ),
                     ))
                 } else {
-                    // Model files absent: skip loading. Tests that only exercise
-                    // request parsing / rejection paths (e.g. box questions,
-                    // invalid JSON) never touch the agent, so `None` is fine.
+                    // OK for testing
                     None
                 };
                 Arc::new(AppState {
@@ -474,7 +469,6 @@ mod tests {
 
     #[test]
     fn models_handler_returns_jev_latest() {
-        // Verify model metadata has expected values without running a server
         let meta = ModelMetadata {
             name: "jev-latest".to_string(),
             description: "General-purpose system one model.".to_string(),
@@ -672,7 +666,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Axum's JSON extractor returns 400 for parse errors by default.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }
