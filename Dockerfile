@@ -1,4 +1,4 @@
-FROM rust:1-bookworm AS builder
+FROM rust:1-trixie AS builder
 
 WORKDIR /app
 
@@ -13,18 +13,18 @@ COPY . /app
 
 RUN cargo build --release
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/layaserve-api /usr/local/bin/layaserve-api
+COPY --from=builder /app/target/release/laya-serve /usr/local/bin/laya-serve
 
 WORKDIR /app
 EXPOSE 8080
 
 ENV RUST_LOG=info
 
-CMD ["/usr/local/bin/layaserve-api", "--model", "/app/models/laya-base", "--port", "8080"]
+CMD ["/usr/local/bin/laya-serve", "--model", "/app/models/laya-base", "--port", "8080"]

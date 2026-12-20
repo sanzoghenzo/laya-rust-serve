@@ -1,0 +1,36 @@
+[tools]
+cargo-audit = "latest"
+prek = "latest"
+rust = "latest"
+
+[tasks.init]
+description = "Install git hooks"
+run = "prek install"
+
+[tasks.build]
+description = "Build release binary"
+run = "cargo build"
+
+[tasks.test]
+description = "Run tests"
+run = "cargo test"
+
+[tasks.fmt]
+description = "Format the code"
+run = "cargo fmt"
+
+[tasks.clippy]
+description = "Run clippy lints"
+run = "CARGO_BUILD_WARNINGS=deny cargo clippy --fix --allow-dirty"
+
+[tasks.audit]
+description = "Run cargo audit"
+run = "cargo audit"
+
+[tasks.check-all]
+description = "Run all checks"
+depends = ["test", "fmt", "clippy", "audit"]
+
+[tasks.start]
+description = "Run the API server"
+run = "cargo run"

@@ -1,0 +1,15 @@
+services:
+  laya-serve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: laya-serve:latest
+    ports:
+      - "8080:8080"
+    environment:
+      RUST_LOG: info
+    volumes:
+      # Mount model files so they persist across container rebuilds.
+      # On first run the server will download missing files from Hugging Face.
+      - ./models:/app/models
+    restart: unless-stopped
