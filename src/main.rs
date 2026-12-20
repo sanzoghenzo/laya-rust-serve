@@ -41,7 +41,7 @@ const REQUIRED_FILES: &[&str] = &[
 /// Shared application state
 #[allow(dead_code)]
 struct AppState {
-    agent: Arc<Agent>,
+    agent: Option<Arc<Agent>>,
     client: Client,
 }
 
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
     eprintln!("Loaded in {:.1}s", t0.elapsed().as_secs_f64());
 
     let state = Arc::new(AppState {
-        agent: Arc::new(agent),
+        agent: Some(Arc::new(agent)),
         client: Client::new(),
     });
 
@@ -144,7 +144,11 @@ async fn system_one_handler(
         .collect::<Result<Vec<_>, _>>()?;
 
     // Run inference in blocking task
-    let agent = Arc::clone(&state.agent);
+    let agent = state
+        .agent
+        .as_ref()
+        .ok_or_else(|| anyhow!("model not loaded"))?;
+    let agent = Arc::clone(agent);
     let state_value = req.state.clone();
     let out = tokio::task::spawn_blocking(move || agent.system_one(&state_value, &questions))
         .await?
@@ -432,15 +436,31 @@ mod tests {
         assert_eq!(question.qtype, QType::Noul);
     }
 
+    /// True when `models/laya-base` contains every required model file.
+    fn model_files_present() -> bool {
+        REQUIRED_FILES
+            .iter()
+            .all(|f| std::path::Path::new("models/laya-base").join(f).exists())
+    }
+
     fn test_state() -> Arc<AppState> {
         static STATE: std::sync::OnceLock<Arc<AppState>> = std::sync::OnceLock::new();
         STATE
             .get_or_init(|| {
-                let agent = Agent::from_dir("models/laya-base", Options::default()).expect(
-                    "failed to load model for tests (are model files present in models/laya-base?)",
-                );
+                let agent = if model_files_present() {
+                    Some(Arc::new(
+                        Agent::from_dir("models/laya-base", Options::default()).expect(
+                            "failed to load model for tests (are model files present in models/laya-base?)",
+                        ),
+                    ))
+                } else {
+                    // Model files absent: skip loading. Tests that only exercise
+                    // request parsing / rejection paths (e.g. box questions,
+                    // invalid JSON) never touch the agent, so `None` is fine.
+                    None
+                };
                 Arc::new(AppState {
-                    agent: Arc::new(agent),
+                    agent,
                     client: Client::new(),
                 })
             })
